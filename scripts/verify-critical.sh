@@ -35,6 +35,10 @@ case "$MODE" in
 	*) echo "::error::未知模式 $MODE（应为 config 或 manifest）" >&2; exit 2 ;;
 esac
 
+# 复位键驱动链（系统运行时长按 Reset 恢复出厂）：iStoreOS 24.10 adc-keys 已 builtin，
+# 但其 io-channel 由 kmod-iio-rockchip-saradc 提供，缺它则 adc-keys deferred probe。
+RESET_KEY="kmod-iio-rockchip-saradc"
+
 FAIL=0
 ok()  { printf '  [OK]   %s\n' "$*"; }
 bad() { printf '  [FAIL] %s\n' "$*"; FAIL=$((FAIL+1)); }
@@ -59,6 +63,24 @@ if [ "$MODE" = "config" ]; then
 		ok "dnsmasq 未与 dnsmasq-full 冲突"
 	fi
 fi
+
+echo
+echo "== [guard] 复位键驱动链（$MODE: $FILE）=="
+# 系统运行时复位键恢复出厂：saradc 提供 io-channel，adc-keys builtin 读取并上报 KEY_RESTART。
+# iStoreOS 24.10 内核已 builtin CONFIG_KEYBOARD_ADC（adc-keys），但其 io-channel 来自
+# kmod-iio-rockchip-saradc；该 kmod 若被 defconfig 丢弃，adc-keys 将永远 deferred probe，
+# 长按 Reset 无效（2026-11-28 发布产物实测缺此包）。两阶段都必须断言。
+for p in $RESET_KEY; do
+	case "$MODE" in
+		config)   pat="^CONFIG_PACKAGE_${p}=y$" ;;
+		manifest) pat="^${p} - " ;;
+	esac
+	if grep -qE "$pat" "$FILE"; then
+		ok "复位键驱动 $p"
+	else
+		bad "复位键驱动 $p 缺失（adc-keys 将永远 deferred probe，长按 Reset 无效）"
+	fi
+done
 
 echo
 if [ "$FAIL" -gt 0 ]; then
