@@ -38,6 +38,8 @@ esac
 # 复位键驱动链（系统运行时长按 Reset 恢复出厂）：iStoreOS 24.10 adc-keys 已 builtin，
 # 但其 io-channel 由 kmod-iio-rockchip-saradc 提供，缺它则 adc-keys deferred probe。
 RESET_KEY="kmod-iio-rockchip-saradc"
+CELLULAR="adb-enablemodem comgt comgt-directip comgt-ncm kmod-qmi_wwan_m kmod-qmi_wwan_q kmod-usb-net-cdc-mbim kmod-usb-net-qmi-wwan kmod-usb-serial-ipw kmod-usb-serial-option kmod-usb-serial-qualcomm kmod-usb-serial-wwan libmbim libqmi libqrtr-glib luci-app-3ginfo-lite luci-app-modem luci-app-sms-tool luci-i18n-modem-zh-cn luci-proto-3g luci-proto-mbim luci-proto-modemmanager luci-proto-ncm luci-proto-qmi modemmanager qmi-utils quectel-CM-5G quectel-timesync sms-tool umbim uqmi wwan"
+SMSC_NET="kmod-phy-smsc kmod-usb-net-smsc95xx"
 
 FAIL=0
 ok()  { printf '  [OK]   %s\n' "$*"; }
@@ -63,6 +65,49 @@ if [ "$MODE" = "config" ]; then
 		ok "dnsmasq 未与 dnsmasq-full 冲突"
 	fi
 fi
+
+echo
+echo "== [guard] 复位键驱动链（$MODE: $FILE）=="
+# 系统运行时复位键恢复出厂：saradc 提供 io-channel，adc-keys builtin 读取并上报 KEY_RESTART。
+# iStoreOS 24.10 内核已 builtin CONFIG_KEYBOARD_ADC（adc-keys），但其 io-channel 来自
+# kmod-iio-rockchip-saradc；该 kmod 若被 defconfig 丢弃，adc-keys 将永远 deferred probe，
+# 长按 Reset 无效（2026-11-28 发布产物实测缺此包）。两阶段都必须断言。
+for p in $RESET_KEY; do
+	case "$MODE" in
+		config)   pat="^CONFIG_PACKAGE_${p}=y$" ;;
+		manifest) pat="^${p} - " ;;
+	esac
+	if grep -qE "$pat" "$FILE"; then
+		ok "复位键驱动 $p"
+	else
+		bad "复位键驱动 $p 缺失（adc-keys 将永远 deferred probe，长按 Reset 无效）"
+	fi
+done
+
+echo
+echo "== [guard] 蜂窝能力已整体移除（$MODE: $FILE）=="
+# 任何蜂窝包被重新选中/进入产物即失败
+for p in $CELLULAR; do
+	case "$MODE" in
+		config)   pat="^CONFIG_PACKAGE_${p}=y$" ;;
+		manifest) pat="^${p} - " ;;
+	esac
+	if grep -qE "$pat" "$FILE"; then
+		bad "蜂窝包 $p 被重新引入（用户要求整体移除蜂窝能力）"
+	fi
+done
+# 反向守卫：SMSC 以太网 PHY 绝不能被误禁（名字含 sms 但是网络驱动）
+for p in $SMSC_NET; do
+	case "$MODE" in
+		config)   pat="^CONFIG_PACKAGE_${p}=y$" ;;
+		manifest) pat="^${p} - " ;;
+	esac
+	if grep -qE "$pat" "$FILE"; then
+		ok "SMSC 网络驱动 $p 保留"
+	else
+		bad "SMSC 网络驱动 $p 缺失（误禁会破坏网络，与蜂窝无关）"
+	fi
+done
 
 echo
 echo "== [guard] 复位键驱动链（$MODE: $FILE）=="
