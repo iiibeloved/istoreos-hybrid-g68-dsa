@@ -150,11 +150,24 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 | **系统运行时 · 按住约 5 秒** | 按住不松开约 5 秒 | 进入 **failsafe 安全模式**（保留配置，可用于救援） |
 | **系统运行时 · 长按 ≥ 5 秒** | 按住 5 秒以上再松开 | **恢复出厂设置**：执行 `firstboot -y && reboot`，清空配置并自动重启，首次启动需再等 1~3 分钟 |
 
-> **SARADC 驱动前提（重要）**：复位键走的是 SARADC（ADC 按键）链路，必须同时满足两点才会生效——① 内核打包 `kmod-iio-rockchip-saradc` 驱动（否则 `adc-keys` 永远 `deferred probe`、`/dev/input` 为空，按键完全无反应）；② DTS 把该键映射为 `KEY_RESTART`。**早期固件（2026-11-28 之前）缺此驱动，物理复位键在系统运行时无效，无法在线补救**（官方源无此 kmod、内核未开 `/dev/mem`）；已在本版本中补齐。若你当前用的仍是旧固件又需要恢复出厂，请 SSH / TTYD 执行 `firstboot -y && reboot`，或在 LuCI「系统 → 备份/升级 → 执行恢复出厂」操作。
+#### 复位键依赖链与守卫（进阶；只想知道怎么用可跳过）
+
+系统运行时按复位键，与刷机时长按进 MaskROM，是**两套互不依赖的链路**：后者只由 U-Boot 在上电瞬间采样 SARADC，**完全不经过内核**；前者要穿过下面四层，任何一层缺失都表现为「按键毫无反应」。
+
+| 层 | 组件 | 作用 | 由哪道守卫锁定 |
+|---|---|---|---|
+| ① U-Boot（上电瞬间） | `CONFIG_SARADC_ROCKCHIP=y` → `setup_boot_mode()` 写下载标志 `0xEF08A53C` / `BOOT_MODE_REG=0xfdc20200` | 长按上电进 MaskROM，供 RKDevTool 识别 | `verify-maskrom.sh` **源码 / 应用后源码树 / 编译产物三层断言** + `maskrom-guard` workflow |
+| ② 内核 ADC 驱动 | `kmod-iio-rockchip-saradc`（连带 `kmod-iio-core`） | 提供 DTS `<&saradc 0>` 所需的 io-channel；缺它 `adc-keys` 永远 `deferred probe`、`/dev/input` 为空 | `selftest.sh` 断言 config 必选 `=y`；`verify-critical.sh` 的 `RESET_KEY` 对 defconfig 后的 `.config` 与最终 `packages.manifest` **各断言一次** |
+| ③ 输入设备与键码 | 24.10 内核 builtin `CONFIG_KEYBOARD_ADC`（`adc-keys`）+ DTS `recovery-key`：`linux,code = <KEY_RESTART>`、`press-threshold-microvolt = <1750>`、`keyup = <1800000>` | 把 ADC 采样转成 `button-hotplug` 能识别的按键事件 | `selftest.sh` **正向**（必须 `KEY_RESTART`）+ **反向**（禁止 `KEY_F12` 残留）守卫；`hw-audit.sh` 交叉核对 DTS ↔ 内核配置 |
+| ④ 用户态 | `kmod-button-hotplug` + `kmod-input-core` + `kmod-input-evdev` + `base-files` 的 `/etc/rc.button/reset` | `SEEN < 1` 重启、`SEEN ≥ 5` 执行 `firstboot -y && reboot` | 随最终 `packages.manifest` 实证交付；恢复出厂只清 `/overlay`，不动固件本身 |
+
+> **SARADC 驱动前提（重要）**：② 内核打包 `kmod-iio-rockchip-saradc` 与 ③ DTS 映射 `KEY_RESTART` 必须同时成立。**早期固件（2026-11-28 之前）两项都不满足**——既缺驱动，键码又是 `KEY_F12`（不在 `button-hotplug` 映射表内），系统运行时按复位键完全无反应，**且无法在线补救**（官方 kmods 源没有 vermagic 精确匹配的 `rockchip_saradc.ko`，内核也未开 `CONFIG_DEVMEM` / `/dev/mem`）；本版本已补齐。若仍在用旧固件又需恢复出厂，请 SSH / TTYD 执行 `firstboot -y && reboot`，或在 LuCI「系统 → 备份/升级 → 执行恢复出厂」操作。
+>
+> **为什么必须守到最终产物（manifest）**：2026-11-28 的 Release 曾出现「`configs/*.config` 里 `CONFIG_PACKAGE_kmod-iio-rockchip-saradc=y` 确实存在、编译也显示成功，但 `packages.manifest` 里没有这个驱动」——刷入后复位键依旧失效。只查 config 会漏掉「配置写了、包没进镜像」这类静默退化。因此 `verify-critical.sh` 做**双阶段 fail-fast**：`make defconfig` 后查真实 `.config`，收集产物时再查 `packages.manifest`，任一阶段缺 `kmod-iio-rockchip-saradc` 即阻断构建 / 禁止发布。网络生命线、蜂窝能力整体移除、SMSC 以太网 PHY 保留也都由同一套双阶段断言锁定（详见第十节「技术实现」）。
 
 > **说明**
 > - 恢复出厂只清除用户配置（`/overlay`），**不会抹掉固件本身，也不会退回旧版本**；完成后需重新走初始化设置。
-> - 旧版固件因 DTS 把该键映射为 `KEY_F12`，系统运行时按复位键**没有任何反应**；新版本已修复，并在 `scripts/selftest.sh` 加了正向 + 反向守卫（必须为 `KEY_RESTART`、禁止 `KEY_F12` 残留），防止上游更新把它改回去。
+> - 旧版固件因 DTS 把该键映射为 `KEY_F12`，系统运行时按复位键**没有任何反应**；新版本已修复，并在 `scripts/selftest.sh` 加了正向 + 反向守卫（必须为 `KEY_RESTART`、禁止 `KEY_F12` 残留），防止上游更新把它改回去；`verify-critical.sh` 另对 `kmod-iio-rockchip-saradc` 做 config / manifest 双阶段断言，防止「配置写了、产物漏包」导致驱动实际没进镜像。
 > - **MaskROM 与恢复出厂互不冲突**：前者是上电瞬间 U-Boot 的行为，后者是 Linux 系统运行时的行为；因此刷机流程（第五节）保持不变。
 > - 判断依据见 `/etc/rc.button/reset`：`SEEN < 1` 重启、`SEEN ≥ 5` 执行 `firstboot -y && reboot`。
 
@@ -171,11 +184,11 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 7. **验证 MaskROM 能力（可选）。** 下次需要刷机时，用第五节的长按 Reset 流程验证一次即可；平时不必反复进 MaskROM。
 8. **完成配置后备份。** 系统 → 备份/升级 → 生成配置备份并妥善保存，便于日后恢复。
 9. **SMB 服务默认已配好，开箱即用。** 固件内置 `samba4-server` 与 `ksmbd-server` 两套 SMB 服务端，二者都监听 TCP **445** 端口，同时自启会争用端口。已通过首次启动脚本默认**启用 samba4、禁用 ksmbd 自启**，无需手动干预即可使用 SMB 共享。若确需改用 ksmbd：在「系统 → 启动项」中禁用 `samba4`、启用 `ksmbd` 并重启即可，SMB 文件共享功能本身不受影响。
-10. **菜单说明**：首页（QuickStart）固定为左侧第一项，网络向导（NetworkGuide）紧随其后；独立的“设置向导”（`luci-app-netwizard`）与多余的“管理面板”（Dashboard）已移除，不影响网络向导配网功能；服务菜单中 `wol` 显示为“网络唤醒”、`wolplus` 显示为“网络唤醒++”，便于区分。服务菜单中的 **Modem**（蜂窝网络）入口已隐藏——它来自 `luci-proto-modemmanager` 自带的 LuCI 菜单节点，本固件通过 `menu.d` 覆盖文件隐藏该入口，但 **4G/5G WWAN 拨号能力、脚本与 ACL 完整保留**，需要蜂窝网络时功能不受影响。
+10. **菜单说明**：首页（QuickStart）固定为左侧第一项，网络向导（NetworkGuide）紧随其后；独立的“设置向导”（`luci-app-netwizard`）与多余的“管理面板”（Dashboard）已移除，不影响网络向导配网功能；服务菜单中 `wol` 显示为“网络唤醒”、`wolplus` 显示为“网络唤醒++”，便于区分。**蜂窝能力已整体移除**：`configs/g68-hybrid.config` 显式关闭全部 32 个蜂窝 / 短信 / 拨号包（`luci-app-sms-tool`、`luci-app-modem`、`modemmanager`、`luci-proto-*`、`libqmi`/`libmbim`、`uqmi`/`umbim`、`wwan`、`quectel-CM-5G` 等），固件不含任何 4G/5G/短信功能，由双阶段守卫拦截上游回流。**注意**：`kmod-phy-smsc` / `kmod-usb-net-smsc95xx` 是 SMSC 以太网 PHY 驱动（名字含 sms 但与蜂窝无关），予以保留并由守卫反向锁定。
 11. **常见误区**：
    - 只接了 LAN 口、没接 WAN → 能进管理页但上不了外网，属正常，接好 WAN 即可。
    - 上级路由 LAN 口与本机 LAN 同为 `192.168.100.x` → 地址冲突，先在向导里把本机 LAN 改到其它网段。
-   - `ip -br link` 里没有 `lan1`~`lan4` / `wan` → 所用镜像可能缺少 DSA 驱动，请核对 Release 的 `packages.manifest` 是否含 `kmod-dsa` / `kmod-dsa-realtek` / `kmod-dsa-rtl8366mb`。
+   - `ip -br link` 里没有 `lan1`~`lan4` / `wan` → 所用镜像的内核 DSA 配置可能丢失。**本固件的 `rtl8365mb` / tagger 是内核内建**（`CONFIG_NET_DSA_REALTEK_RTL8365MB=y`，由 `device/kernel-config` 注入），不是可安装的 kmod，因此 `packages.manifest` 里**本来就不会有** `kmod-dsa` / `kmod-dsa-realtek` / `kmod-dsa-rtl8366mb`，请勿以此判定驱动缺失；应核对构建产物的内核配置（`config.buildinfo`）与 `ip -br link` 实测结果。
    - 面板 2.5G 标识口按 1000 Mb/s 工作 → 规格如此，不是故障。
 
 ---
@@ -213,7 +226,7 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 
 | 现象 | 处理 |
 | --- | --- |
-| 刷机后只能当交换机、拿不到 IP、无 WAN | 确认所用镜像是带 DSA 驱动的新版（见 Release 的 `packages.manifest` 是否含 `kmod-dsa` / `kmod-dsa-realtek` / `kmod-dsa-rtl8366mb`）；旧版无这些驱动，需重刷新版 |
+| 刷机后只能当交换机、拿不到 IP、无 WAN | 先执行 `ip -br link` 看是否有 `lan1`~`lan4` / `wan`。本版 DSA 驱动（`rtl8365mb` + tagger RTL4_A）是**内核内建**，不会（也不必）出现在 `packages.manifest` 的 `kmod-dsa*` 清单里，请勿按该清单判断驱动缺失；若五个网卡确实缺失，多为内核 `config.buildinfo` 符号或 915 补丁未生效，请核对构建产物并重刷带守卫的新版 |
 | `ip -br link` 看不到 `lan1`~`lan4` / `wan` | 镜像缺 DSA 驱动或设备树不匹配，重刷带 915 补丁与 DSA 驱动的新版 |
 | 能进管理页但上不了外网 | 检查 `wan` 口是否接了上级路由 / 光猫；`wan` 是否为 DHCP；上级 LAN 是否与本机能正常连通 |
 | 管理页打不开 | 用 `ipconfig` 查电脑默认网关再访问；或确认处于同网段；首次启动请等 1~3 分钟 |
@@ -241,7 +254,8 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 7. **Feed 防漂移、只交付 squashfs**：滚动 feed 锁到已验证提交、同名包来源固定、依赖版本守卫通过；显式关闭 ext4 rootfs，仅发布 squashfs 镜像（见 10.3）。
 8. **文本文件行尾 = LF**：`configs/*.config`、`scripts/*.sh`、workflow 与 `device/files/` 下脚本必须全部以 LF 存储，由 `selftest.sh` 第 0.5 节逐文件扫描 CR 并阻断构建（CRLF 会让 `grep -qx` 自检、`make defconfig` 与 `/bin/sh` 的 `set` 指令失效，见 10.3）；
 9. **核心网络包双阶段 fail-fast**：`verify-critical.sh` 在 `make defconfig` 后与最终 `packages.manifest` 各断言一次（DNS/DHCP/网络生命线），任一缺失即阻断构建 / 禁止发布，防上游 feed 漂移静默丢包（见 10.6）。
-10. **服务菜单 Modem 入口保持隐藏**：`zz-hide-modem.json` 覆盖必须投递且 `depends.fs` 恒假逻辑不被破坏（`selftest` 第 14 节断言；4G/5G WWAN 拨号功能保留）。
+10. **蜂窝能力保持整体移除**：config 中 32 个蜂窝包必须全部为 `is not set`，`verify-critical.sh` 在 defconfig 后与最终 manifest 各断言一次（任一重新出现即失败），同时反向锁定 SMSC 以太网 PHY 驱动不被误禁；`zz-hide-modem.json` 覆盖作为菜单层纵深兜底必须投递（`selftest` 第 14 节断言）。
+11. **系统运行时 Reset 恢复出厂链路完整且不退化**：DTS 必须 `KEY_RESTART`（禁 `KEY_F12`）、config 必须 `CONFIG_PACKAGE_kmod-iio-rockchip-saradc=y`、**最终 `packages.manifest` 必须真的含该驱动**；`selftest.sh` 静态三断言 + `verify-critical.sh` config/manifest 双阶段断言任一失配即 fail-fast。
 
 ### 10.3 关键机制
 
@@ -252,9 +266,10 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 - **只交付 squashfs**：`configs/g68-hybrid.config` 显式关闭 `CONFIG_TARGET_ROOTFS_EXT4FS`、保留 `CONFIG_TARGET_ROOTFS_SQUASHFS=y`，并在 `make defconfig` 后二次压回校验；收集产物时拒绝任何 `*-ext4*.img.gz`。ext4 不压缩（未压缩 rootfs 树约 691 MiB，塞不进 500 MiB 分区），squashfs 压缩后约 100 MiB，故只发布 squashfs 镜像。
 - **Go 工具链放宽**：`ddns-go` / `xray` / `sing-box` 等 small feed 的 Go 包要求 Go >= 1.25（早期失败日志：`go: go.mod requires go >= 1.25.0 (running go 1.23.12)`）。`build.yml` 把 `feeds/packages/lang/golang/` 内的 `GOTOOLCHAIN=local` 统一替换为 `auto`，让各包自动获取匹配工具链，并保留「并行编译失败 → `-j1 V=s` 单线程重试」兜底，规避多包并发下载工具链的竞态。
 - **文本文件行尾固定为 LF（自检强制）**：`scripts/*.sh`、`configs/*.config`、`.github/workflows/*.yml` 与 `device/files/` 下的脚本必须全部以 LF 存储；`selftest.sh` 第 0.5 节在编译前逐文件扫描 CR 字符并阻断构建。历史上两类事故均由 CRLF 引起：`configs/g68-hybrid.config` 被写成 CRLF 时，行尾 `\r` 让 `grep -qx "CONFIG_PACKAGE_xxx=y"` 全项误报、`make defconfig` 静默丢符号；`scripts/dep-guard.sh` 被写成 CRLF 时，dash 把 `set -u\r` 解析为 `Illegal option`，build 作业在进入编译前直接退出。注意：通过 Git Data API 直接创建 blob 会绕过 git 客户端的行尾规范化，提交前务必核对远程 blob 的真实行尾。
+- **复位键驱动链双阶段守卫（fail-fast）**：`scripts/verify-critical.sh` 的 `RESET_KEY` 把 `kmod-iio-rockchip-saradc` 与网络生命线、蜂窝移除、SMSC 保留放在同一套断言里，在 `make defconfig` 之后查真实 `.config`、收集产物时再查最终 `packages.manifest`；两个阶段任一缺包即阻断构建 / 禁止发布。`selftest.sh` 另有 DTS 正向（`KEY_RESTART`）+ 反向（禁止 `KEY_F12`）+ config 必选三道静态断言，`hw-audit.sh` 交叉核对 `adc-keys` / `&saradc` 锚点。起因是 2026-11-28 的一次「config 有 `=y`、产物却漏驱动」事故：仅守 config 不足以保证刷入后复位键可用。
 - **核心网络包双阶段守卫（fail-fast）**：`verify-critical.sh` 在两处拦截——① `build` 作业 `make defconfig` 之后查真实 `.config`（`dnsmasq-full=y` 且与 `dnsmasq` 互斥），② 收集产物时查最终 `packages.manifest`（`dnsmasq-full` / `firewall4` / `netifd`）。DSA 网络驱动为内核内建（`CONFIG_NET_DSA_*`，由 `device/kernel-config` 注入、`selftest` 第 6 节与 `hw-audit` H3 在源码层守护），故不出现在 opkg manifest；本脚本守的是用户态网络生命线。`selftest.sh` 第 13 节断言该脚本存在且两处挂载点齐全，防止守卫被误摘。历史上 swconfig 版曾因用户态工具未进最终镜像导致 LAN 拿不到 IP，这道守卫确保同类漂移在编译前 / 发布前即被拦截。
-- **服务菜单 Modem 项隐藏**：`device/files/usr/share/luci/menu.d/zz-hide-modem.json` 用 `menu.d` 后加载覆盖 + `depends.fs` 恒假机制隐藏 `admin/status/modemmanager` 节点（`zz-` 排序在 `luci-` 之后），只隐藏入口，不删包、不删拨号脚本 / ACL，4G/5G WWAN 功能保留。`selftest.sh` 第 14 节断言该覆盖文件存在且恒假逻辑完整，防止被误删后菜单重新露出。
-- **多重自动化守卫**：`selftest.sh`（含补丁白名单 910/911/913/915 与 tagger 断言、守卫自身完整性、Modem 覆盖完整性）、`hw-audit.sh`、`verify-maskrom.sh`、`package-guard`、`verify-critical.sh`（双阶段网络包守卫）。
+- **蜂窝能力整体移除 + 双阶段守卫**：主动防线在编译期——`configs/g68-hybrid.config` 用 `# CONFIG_PACKAGE_x is not set` 显式关闭 32 个蜂窝包（含 `comgt-ncm` / `luci-proto-ncm` / `quectel-timesync` 等会在 `make defconfig` 时把末端包反向 select 回 `=y` 的源包），`verify-critical.sh` 的 `CELLULAR` 清单在 defconfig 后的 `.config` 与最终 `packages.manifest` 各查一次，任一出现即失败；`SMSC_NET` 清单（`kmod-phy-smsc` / `kmod-usb-net-smsc95xx`）做**反向断言**，防止名字含 sms 的以太网 PHY 驱动被误禁。菜单层 `zz-hide-modem.json` 是上游意外带回时的纵深兜底，`selftest.sh` 第 14 节断言其存在且恒假逻辑完整。
+- **多重自动化守卫**：`selftest.sh`（含 0.5 LF 行尾、补丁白名单 910/911/913/915 与 tagger 断言、复位键 DTS 正反向、守卫自身完整性、Modem 覆盖完整性）、`hw-audit.sh`、`verify-maskrom.sh`（MaskROM 三层）、`package-guard`、`verify-critical.sh`（网络生命线 / RESET_KEY / 蜂窝移除 / SMSC 反向锁定 的双阶段断言）、`dep-guard.sh`（依赖版本）。
 
 ### 10.4 构建流水线
 
@@ -274,9 +289,9 @@ uboot-check ──► feed-pin 固定提交 → 只编译 u-boot + 三层产物�
    ▼
 build ──► feed-pin 锁定滚动 feed → feed-sources 固定同名包来源
           → defconfig → 关闭 ext4 / 保留 squashfs
-          → verify-critical(config) 网络包守卫 → dep-guard 依赖版本守卫
+          → verify-critical(config) 网络包 + 复位键驱动 + 蜂窝移除守卫 → dep-guard 依赖版本守卫
           → 全量编译 → 仅收集 squashfs 镜像 → 分区表校验
-          → verify-critical(manifest) 产物级守卫
+          → verify-critical(manifest) 产物包 + 复位键驱动 + 蜂窝移除 产物级守卫
           → artifact → Release → 回写 state 锁
 ```
 
@@ -285,7 +300,7 @@ build ──► feed-pin 锁定滚动 feed → feed-sources 固定同名包来�
 | `check-upstream` | 对比上游 commit 与 `state` 锁，决定是否构建 |
 | `prepare` | 应用设备层、静态自检、硬件审核、官方基准去重 |
 | `uboot-check` | `feed-pin` 固定提交后独立编译 u-boot，验证 MaskROM 链路 |
-| `build` | 固定 feed 提交与同名包来源、defconfig 归一化（关闭 ext4）、核心网络包双阶段守卫（defconfig 后 + manifest）、依赖版本守卫、全量编译、仅接受 squashfs 镜像并校验、发布 Release、回写 `upstream.lock` |
+| `build` | 固定 feed 提交与同名包来源、defconfig 归一化（关闭 ext4）、核心网络包 / **复位键驱动** / 蜂窝移除三合一双阶段守卫（defconfig 后 + manifest）、依赖版本守卫、全量编译、仅接受 squashfs 镜像并校验、发布 Release、回写 `upstream.lock` |
 
 触发方式：`push`（配置变更）、`workflow_dispatch`（手动）、`schedule`（每周检查）、`upstream-watch`（上游变化自动触发）。
 
@@ -299,13 +314,13 @@ device/
   kernel-patches/        910/911/913/914/915 内核补丁（915 为 SGMII MAC 选择修复）
   uboot/                 u-boot overlay（boot_mode、defconfig、板级 dts、版本守卫）
   i18n-overlay/          中文覆盖（条件投递）
-  files/                 落盘配置与 LuCI 菜单覆盖（含 zz-hide-modem.json 隐藏 Modem 入口）
+  files/                 落盘配置与 LuCI 菜单覆盖（含 zz-hide-modem.json 蜂窝回流兜底）
   hw-exemptions.txt      硬件豁免清单（如 WiFi）
 scripts/                 apply / selftest / hw-audit / verify-maskrom / package-guard 等
   feed-pin.sh            按 feeds.lock 固定滚动 feed 提交（防 main 漂移）
   feed-sources.sh        按 feed-precedence.txt 固定同名包的生效来源
   dep-guard.sh           defconfig 后全包依赖版本一致性守卫（fail-fast）
-  verify-critical.sh     核心网络包双阶段守卫（defconfig 后 + manifest，fail-fast）
+  verify-critical.sh     网络生命线 + RESET_KEY(saradc) + 蜂窝移除 + SMSC 反向锁定 双阶段守卫（defconfig 后 + manifest，fail-fast）
 configs/
   g68-hybrid.config      完整包配置（含目标 / 设备 / 分区，显式关闭 ext4 rootfs）
   feeds.lock            滚动 feed 的已验证提交
@@ -325,10 +340,11 @@ configs/
 | LAN DHCP/DNS（`dnsmasq-full`）与网络生命线 | `configs/g68-hybrid.config` 显式选 `dnsmasq-full`、关闭 `dnsmasq` | `verify-critical.sh` 在 defconfig 后与最终 manifest 双阶段断言；缺包即阻断 |
 | 长按 Reset → MaskROM | u-boot overlay（`boot_mode.c` + ADC defconfig + 板级 dts），overlay-only 覆盖 | `verify-maskrom.sh` 源码 / 应用后 / 编译产物三层断言 + `maskrom-guard` workflow |
 | 只出 squashfs、分区标称 4096 MiB | config 显式关闭 ext4、build 二次压回 | 收集产物拒绝 `*-ext4*.img.gz` + 读 MBR 校验分区表 |
-| 服务菜单 Modem 入口隐藏 | `device/files/usr/share/luci/menu.d/zz-hide-modem.json`，`zz-` 排序在 `luci-` 之后覆盖 `depends.fs` 为恒假 | `selftest` 第 14 节断言覆盖文件存在且恒假逻辑完整；只隐藏入口，WWAN 拨号脚本 / ACL 保留 |
+| 蜂窝能力整体移除（用户决策） | `configs/g68-hybrid.config` 显式关闭 32 个蜂窝包（`is not set`） | `verify-critical.sh` 在 defconfig 后与 manifest 各查一次 `CELLULAR`：任一重新引入即失败；`SMSC_NET` 反向断言锁定以太网 PHY 不被误禁；`selftest` 第 14 节守住 `zz-hide-modem.json` 菜单兜底 |
+| 系统运行时 Reset 恢复出厂 | DTS `recovery-key` → `KEY_RESTART`（整文件 overlay）+ config 显式选 `kmod-iio-rockchip-saradc`；`adc-keys` 由 24.10 内核 builtin | `selftest.sh` 正向（`KEY_RESTART`）/ 反向（禁 `KEY_F12`）/ config 必选三断言 + `hw-audit.sh` 锚点核对；`verify-critical.sh` 在 `.config` 与 `packages.manifest` 各断言一次 `RESET_KEY`，缺驱动即阻断构建 / 禁止发布（2026-11-28 漏包事故不再重演） |
 | 上游变更自动重建 | `check-upstream` / `upstream-watch` 比较上游 commit 与 `state` 锁 | 上游变化即触发构建并回写锁；`schedule` 周期复查 |
 
-要点：网络能力分散在「内核符号（DSA 驱动）+ 用户态包（dnsmasq-full 等）+ 板级映射」三层，分别由源码层 selftest/hw-audit 与构建层 verify-critical 守护；MaskROM 由独立 u-boot overlay 与三层产物断言守护。二者都不依赖上游默认值，上游只提供基座，设备层以 overlay 交付且每轮重建都复验。
+要点：网络能力分散在「内核符号（DSA 驱动）+ 用户态包（dnsmasq-full 等）+ 板级映射」三层，分别由源码层 selftest/hw-audit 与构建层 verify-critical 守护；MaskROM 由独立 u-boot overlay 与三层产物断言守护；**系统运行时复位键**则由 DTS 正反向断言 + `RESET_KEY` 的 config/manifest 双阶段断言守护，确保驱动真的进了镜像。这些能力都不依赖上游默认值，上游只提供基座，设备层以 overlay 交付且每轮重建都复验——跟随上游带来的是重建与复验，不是守卫退化。
 
 ---
 
