@@ -25,8 +25,9 @@ on:
         type: boolean
         default: true
 concurrency:
-  group: g68-hybrid-${{ github.ref }}
-  cancel-in-progress: true
+  # v2 namespace: avoid stale stuck runs blocking fixed builds
+  group: g68-hybrid-v2-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: write
   issues: write
@@ -39,13 +40,6 @@ env:
   # rootfs_data 分区大小（MiB）：apply-device.sh 会把上游写死的 USERDATASIZE="2048"
   # 改成 USERDATASIZE="${ROOTFS_DATA_PARTSIZE:-4096}"，这里显式固定为 4096。
   ROOTFS_DATA_PARTSIZE: "4096"
-  # 独立单包仓库（以本地 package/ 方式引入，不进 feeds 全量索引）
-  # - luci-app-menusort  服务菜单排序（官方不提供，iiibeloved/luci-app-menusort）
-  # - luci-app-adguardhome  Docker 版 AdGuard Home（iiibeloved/luci-app-adguardhome，
-  #   v1.0.3+；kenzok8/small 里的是传统守护进程版，不用它）
-  PKG_MENUSORT_URL: https://github.com/iiibeloved/luci-app-menusort
-  PKG_ADGUARDHOME_URL: https://github.com/iiibeloved/luci-app-adguardhome
-
 jobs:
   # ---------- 上游变更检查（定时/手动均可，push 时跳过）----------
   check-upstream:
@@ -294,6 +288,7 @@ jobs:
         run: |
           cd istoreos
           ./scripts/feeds update -a >/dev/null
+          sh ../scripts/feed-pin.sh . ../configs/feeds.lock
           ./scripts/feeds install -a >/dev/null
           echo "feeds 安装完成"
       - name: 只编译 u-boot
@@ -334,21 +329,23 @@ jobs:
           sh scripts/apply-device.sh istoreos
           sh scripts/selftest.sh istoreos
           # 官方 feeds 之后再按名安装 iStoreOS 官方缺失的包
-          # （small 内与官方同名的包不安装，保持"以官方为基准"）
+          # 同名包来源由 configs/feed-precedence.txt 统一声明（如 sing-box 取 small）
           ( cd istoreos
             ./scripts/feeds update -a >/dev/null
+            sh ../scripts/feed-pin.sh . ../configs/feeds.lock
             ./scripts/feeds install -a >/dev/null
-            ./scripts/feeds update small >/dev/null
-            for p in quickstart luci-app-quickstart luci-app-netwizard luci-app-alist alist \
+            for p in quickstart luci-app-quickstart \
                      luci-app-ddns-go ddns-go \
                      luci-app-openclash luci-app-passwall luci-app-homeproxy \
                      sing-box xray-core geoview smartdns haproxy shadowsocks-rust \
                      shadowsocksr-libev simple-obfs v2ray-plugin chinadns-ng dns2socks microsocks tcping; do
               ./scripts/feeds install "$p" >/dev/null 2>&1 || echo "::warning::feeds install $p 失败（该包将被跳过）"
             done
+            # 同名包来源优先级：删官方旧链接、从指定 feed 重装、校验生效路径
+            sh ../scripts/feed-sources.sh . ../configs/feed-precedence.txt
             echo "=== small 已装包 ==="; ls package/feeds/small 2>/dev/null | tr '\n' ' '; echo
             # Go 工具链：iStoreOS 的 golang 1.23 固定 GOTOOLCHAIN=local，而 small 的
-            # xray-core / sing-box / alist / ddns-go 的 go.mod 要求 go>=1.25，
+            # xray-core / sing-box / ddns-go 的 go.mod 要求 go>=1.25，
             # local 模式下必然报 "requires go >= 1.25.0"。改为 auto：
             # go 按各包 go.mod 自动下载所需 host 工具链（仅 host 端自举，
             # 交叉编译目标仍是 aarch64_generic）。
@@ -360,41 +357,21 @@ jobs:
             done < <(grep -rl 'GOTOOLCHAIN=local' feeds/packages/lang/golang/ 2>/dev/null || true)
             [ "$n" -gt 0 ] || echo "::warning::未找到 GOTOOLCHAIN=local（golang 包结构可能变化）"
           )
-          # ----------------------------------------------------------------
-          # 注入 luci-app-menusort + luci-app-adguardhome（独立仓库单包，
-          # 不走 small feed，保证拿到 iiibeloved/luci-app-adguardhome
-          # Docker 版 v1.0.3+，而不是 small 源里的传统守护进程版）
-          # ----------------------------------------------------------------
-          rm -rf /tmp/menusort-src /tmp/adguardhome-src
-
-          if ! git clone --depth 1 "$PKG_MENUSORT_URL" /tmp/menusort-src; then
-            echo "::error::luci-app-menusort 拉取失败"
-            rm -rf package/luci-app-menusort /tmp/menusort-src
-            exit 1
-          fi
-          MK=/tmp/menusort-src/Makefile
-          VER=$(sed -n 's/^PKG_VERSION:=//p' "$MK" | head -n1 | tr -d '[:space:]')
-          REL=$(sed -n 's/^PKG_RELEASE:=//p' "$MK" | head -n1 | tr -d '[:space:]')
-          mkdir -p package; rm -rf package/luci-app-menusort
-          cp -a /tmp/menusort-src/. package/luci-app-menusort/
-          rm -rf package/luci-app-menusort/.git package/luci-app-menusort/.github
-          echo "✅ luci-app-menusort ${VER}-r${REL} @$(git -C /tmp/menusort-src rev-parse --short=12 HEAD)"
-
-          if ! git clone --depth 1 "$PKG_ADGUARDHOME_URL" /tmp/adguardhome-src; then
-            echo "::error::luci-app-adguardhome 拉取失败"
-            rm -rf package/luci-app-adguardhome /tmp/adguardhome-src
-            exit 1
-          fi
-          MK=/tmp/adguardhome-src/Makefile
-          VER=$(sed -n 's/^PKG_VERSION:=//p' "$MK" | head -n1 | tr -d '[:space:]')
-          REL=$(sed -n 's/^PKG_RELEASE:=//p' "$MK" | head -n1 | tr -d '[:space:]')
-          mkdir -p package; rm -rf package/luci-app-adguardhome
-          cp -a /tmp/adguardhome-src/. package/luci-app-adguardhome/
-          rm -rf package/luci-app-adguardhome/.git package/luci-app-adguardhome/.github
-          echo "✅ luci-app-adguardhome ${VER}-r${REL} @$(git -C /tmp/adguardhome-src rev-parse --short=12 HEAD)"
           cp configs/g68-hybrid.config istoreos/.config
           cd istoreos
           make defconfig 2>&1 | tail -20
+          # ext4 rootfs 二次压回：iStoreOS 基线 TARGET_ROOTFS_EXT4FS 为
+          # "default y if USES_EXT4"，rockchip FEATURES 含 ext4，defconfig 会把它
+          # 拉回 y，镜像阶段对未压缩 rootfs 树（约 691MiB）跑 make_ext4fs -l 500MiB
+          # 必然 out of space。这里在 defconfig 后强制压回并校验。
+          sed -i -E 's/^CONFIG_TARGET_ROOTFS_EXT4FS=y$/# CONFIG_TARGET_ROOTFS_EXT4FS is not set/' .config
+          if grep -q '^CONFIG_TARGET_ROOTFS_EXT4FS=y$' .config; then
+            echo "::error::ext4 rootfs 仍为 y，镜像阶段将因 make_ext4fs 容量不足失败"
+            exit 1
+          fi
+          grep -q '^CONFIG_TARGET_ROOTFS_SQUASHFS=y$' .config \
+            || { echo "::error::squashfs 未选中（ext4 关闭后将无可用镜像）"; exit 1; }
+          echo "[OK] ext4 rootfs 已关闭，仅保留 squashfs"
           echo "=== 关键配置确认 ==="
           grep -E "CONFIG_TARGET_rockchip_armv8_DEVICE_nsy_g68-plus|CONFIG_TARGET_KERNEL_PARTSIZE|CONFIG_TARGET_ROOTFS_PARTSIZE|CONFIG_PACKAGE_luci-app-store" .config || true
           grep -q '^CONFIG_PACKAGE_dnsmasq-full=y$' .config || { echo "::error::dnsmasq-full 未选中（DNS 替换失败）"; exit 1; }
@@ -402,6 +379,13 @@ jobs:
             echo "::error::dnsmasq 与 dnsmasq-full 同时选中（PROVIDES 同名，必须互斥）"
             exit 1
           fi
+          # 核心网络包守卫（defconfig 后）：selftest 只查 config 输入，这里查
+          # defconfig 展开后的真实 .config —— 防上游 feed 漂移让 dnsmasq-full
+          # 等关键包被静默丢弃（DSA 驱动为内核内建，另由 hw-audit/selftest 守）。
+          sh ../scripts/verify-critical.sh config .config
+          # 通用依赖守卫：遍历所有选中包的版本化依赖并校验同名包来源，
+          # 在 defconfig 后秒级拦截上游 feed 漂移，避免编译 3 小时后才失败。
+          sh ../scripts/dep-guard.sh . ../configs/feed-precedence.txt
       - name: 缓存 dl
         uses: actions/cache@v4
         with:
@@ -451,8 +435,17 @@ jobs:
       - name: 收集产物
         run: |
           set -eu
-          IMG=$(find istoreos/bin/targets/rockchip/armv8 -name '*nsy_g68-plus*sysupgrade.img.gz' | head -1)
-          [ -n "$IMG" ] || { echo "::error::未找到固件镜像"; ls -l istoreos/bin/targets/rockchip/armv8 2>/dev/null || true; exit 1; }
+          # 产物守卫：只接受 squashfs sysupgrade，禁止 ext4 rootfs 变体混入发布。
+          # 若 defconfig 二次压回失效让 ext4 镜像被造出，这里直接失败而不是发错固件。
+          IDIR=istoreos/bin/targets/rockchip/armv8
+          EXT4_IMG=$(find "$IDIR" -maxdepth 1 -name '*ext4*.img.gz' -print -quit 2>/dev/null || true)
+          if [ -n "$EXT4_IMG" ]; then
+            echo "::error::检测到非预期的 ext4 rootfs 镜像（ext4 应已关闭）: $EXT4_IMG"
+            exit 1
+          fi
+          IMG=$(find "$IDIR" -name '*squashfs-sysupgrade.img.gz' | head -1)
+          [ -n "$IMG" ] || IMG=$(find "$IDIR" -name '*nsy_g68-plus*sysupgrade.img.gz' | head -1)
+          [ -n "$IMG" ] || { echo "::error::未找到 squashfs sysupgrade 固件镜像"; ls -l "$IDIR" 2>/dev/null || true; exit 1; }
           cp "$IMG" .
           # 校验 rootfs_data=4096MiB：必须读 MBR 分区表，不能用镜像体积。
           # 上游 pine64-img 未设置 PADDING，gen_image_generic.sh 不会把 userdata 分区
@@ -462,6 +455,9 @@ jobs:
           SHA=$(sha256sum "$(basename "$IMG")" | awk '{print $1}')
           CNT=$(grep -h ' - ' istoreos/bin/targets/rockchip/armv8/*.manifest 2>/dev/null | wc -l)
           cat istoreos/bin/targets/rockchip/armv8/*.manifest > ./packages.manifest
+          # 最终 manifest 守卫：确认真正进镜像的包齐全，缺任一网络/DHCP 生命线包
+          # 则禁止发布 Release（defconfig 后的守卫之外再加一道产物级兜底）。
+          sh scripts/verify-critical.sh manifest packages.manifest
           sha256sum "$(basename "$IMG")" > sha256sums
           echo "IMG=$(basename "$IMG")" >> "$GITHUB_ENV"
           echo "SHA=$SHA" >> "$GITHUB_ENV"
@@ -502,6 +498,20 @@ jobs:
             echo "- 基座: iStoreOS \`$ISTOREOS_BRANCH\` @ \`$(sed -n 's/^commit=//p' upstream.lock)\`"
             echo "- 包数: **${PKGCOUNT}** 个"
             echo "- 镜像 sha256: \`${SHA}\`"
+            echo ""
+            echo "### 内置独立仓库应用（本次构建实际版本）"
+            echo ""
+            MSV=$(awk -F' - ' '$1=="luci-app-menusort"{print $2; exit}' packages.manifest)
+            AGV=$(awk -F' - ' '$1=="luci-app-adguardhome"{print $2; exit}' packages.manifest)
+            VF=istoreos/files/etc/g68-app-versions
+            MSC=$(sed -n 's/^MENUSORT_COMMIT=//p' "$VF" 2>/dev/null || true)
+            AGC=$(sed -n 's/^ADGUARDHOME_COMMIT=//p' "$VF" 2>/dev/null || true)
+            echo "| 应用 | 本次版本 | 源码 commit | 构建提交 |"
+            echo "| --- | --- | --- | --- |"
+            echo "| \`luci-app-menusort\` | \`${MSV:-未检出}\` | \`${MSC:-未记录}\` | \`${GITHUB_SHA:0:8}\` |"
+            echo "| \`luci-app-adguardhome\` | \`${AGV:-未检出}\` | \`${AGC:-未记录}\` | \`${GITHUB_SHA:0:8}\` |"
+            echo ""
+            echo "> 两个包在每次构建时实时拉取各自 \`main\` 最新版，版本不写死在 README；实际版本以本表与 \`packages.manifest\` 为准，构建前有最低版本守卫（menusort 1.0.8 / adguardhome 1.0.0）。"
             echo ""
             echo "### 刷机（与 immortalwrt 完全一致）"
             echo "1. USB 双公头线连接电脑与设备（OTG/靠网口 USB）"

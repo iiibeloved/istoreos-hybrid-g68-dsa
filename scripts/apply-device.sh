@@ -174,17 +174,100 @@ if [ -f "$DEV/kernel-config" ]; then
 fi
 
 # ---------- 7.7) 第三方 feed：iStoreOS 官方 feeds 缺失的 quickstart / 网络向导 ----------
-# 官方 feeds（packages / luci / store / third）不含 quickstart、luci-app-quickstart、
-# luci-app-netwizard，config 中对应项会被 defconfig 静默丢弃 → 固件既无 iStoreOS 首页
-# 也无"网络向导"。这里只声明 small 源；安装由 build.yml 按名执行，避免 install -a 覆盖官方同名包。
+# 官方 feeds（packages / luci / store / third）不含 quickstart、luci-app-quickstart，
+# config 中对应项会被 defconfig 静默丢弃 → 固件既无 iStoreOS 首页也无"网络向导"。
+# 这里只声明 small 源；安装由 build.yml 按名执行，避免 install -a 覆盖官方同名包。
 FCL="$ROOT/feeds.conf"
 [ -f "$FCL" ] || cp "$ROOT/feeds.conf.default" "$FCL"
 if ! grep -q '^src-git small ' "$FCL"; then
 	echo 'src-git small https://github.com/kenzok8/small-package.git;main' >> "$FCL"
-	say "feeds.conf: 已追加 small 源（quickstart / 网络向导 / alist / ddns-go）"
+	say "feeds.conf: 已追加 small 源（quickstart / 网络向导 / ddns-go）"
 else
 	say "feeds.conf: small 源已存在"
 fi
+
+
+# ---------- 7.8) 服务菜单排序应用 luci-app-menusort（独立仓库单包）----------
+# LuCI 服务菜单默认按英文 A-Z 排，中文界面下看起来杂乱。本包提供按
+# 「英文名 A-Z → 中文名拼音」一键排序（/usr/bin/menusort），架构 all，
+# 仅依赖 luci-base；与 standalone 固件保持一致。overlay-only 仓库没有
+# 完整源码树，构建开始时把该包 clone 进上游 package/ 即可被 config 选中。
+MENUDIR="$ROOT/package/luci-app-menusort"
+if [ -f "$MENUDIR/Makefile" ] && grep -q 'PKG_NAME:=luci-app-menusort' "$MENUDIR/Makefile"; then
+	say "menusort 已存在（$MENUDIR），跳过 clone"
+	MENU_COMMIT=$(git ls-remote "https://github.com/iiibeloved/luci-app-menusort" HEAD 2>/dev/null | cut -f1 | cut -c1-12 || true)
+else
+	rm -rf "$MENUDIR"
+	if git clone --depth 1 "https://github.com/iiibeloved/luci-app-menusort" "$MENUDIR"; then
+		MENU_COMMIT=$(git -C "$MENUDIR" rev-parse --short=12 HEAD)
+		rm -rf "$MENUDIR/.git" "$MENUDIR/.github"
+		say "menusort 已投递到 package/luci-app-menusort"
+	else
+		rm -rf "$MENUDIR"
+		die "menusort 克隆失败——服务菜单排序能力不可缺失"
+	fi
+fi
+
+
+
+# ---------- 7.9) AdGuard Home 管理应用 luci-app-adguardhome（独立仓库单包）----------
+# LuCI 服务菜单管理 Docker 版 AdGuard Home：安装插件仅添加菜单，进入页面
+# 配置目录并点击「安装」后才真正拉取镜像部署容器（与 Home Assistant 一致）。
+# overlay-only 仓库没有完整源码树，构建开始时 clone 进上游 package/ 即可被 config 选中。
+AGHDIR="$ROOT/package/luci-app-adguardhome"
+if [ -f "$AGHDIR/Makefile" ] && grep -q 'PKG_NAME:=luci-app-adguardhome' "$AGHDIR/Makefile"; then
+	say "adguardhome 已存在（$AGHDIR），跳过 clone"
+	AGH_COMMIT=$(git ls-remote "https://github.com/iiibeloved/luci-app-adguardhome" HEAD 2>/dev/null | cut -f1 | cut -c1-12 || true)
+else
+	rm -rf "$AGHDIR"
+	if git clone --depth 1 "https://github.com/iiibeloved/luci-app-adguardhome" "$AGHDIR"; then
+		AGH_COMMIT=$(git -C "$AGHDIR" rev-parse --short=12 HEAD)
+		rm -rf "$AGHDIR/.git" "$AGHDIR/.github"
+		say "adguardhome 已投递到 package/luci-app-adguardhome"
+	else
+		rm -rf "$AGHDIR"
+		die "adguardhome 克隆失败——AdGuard Home 服务菜单不可缺失"
+	fi
+fi
+
+# ---------- 7.10) 内置独立仓库应用版本守卫 + 构建时版本记录 ----------
+# 两个单包仓库每次构建都实时拉取 main 最新版，版本是动态的：这里从实际投递的
+# Makefile 读出版本，做最低版本守卫（回退即终止），并记录版本与源码 commit。
+# 结果写入 files/etc/g68-app-versions 随固件发布，Release 说明再从这里取用。
+MENUSORT_MIN_VERSION=1.0.8
+ADGUARDHOME_MIN_VERSION=1.0.0
+
+g68_pkg_field() {
+	sed -n "s/^$2:=//p" "$1/Makefile" 2>/dev/null | head -n1 | tr -d '[:space:]'
+}
+
+g68_version_guard() {
+	# $1=包名 $2=包目录 $3=最低版本
+	V=$(g68_pkg_field "$2" PKG_VERSION)
+	R=$(g68_pkg_field "$2" PKG_RELEASE)
+	[ -n "$V" ] && printf '%s' "$V" | grep -Eq '^[0-9]+(\.[0-9]+){1,3}$' \
+		|| die "$1 Makefile 缺少合法 PKG_VERSION（读到: '$V'）"
+	[ -n "$R" ] && printf '%s' "$R" | grep -Eq '^[0-9]+$' \
+		|| die "$1 Makefile 缺少合法 PKG_RELEASE（读到: '$R'）"
+	LOWEST=$(printf '%s\n%s\n' "$3" "$V" | sort -V | head -n1)
+	[ "$LOWEST" = "$3" ] || die "$1 版本回退: $V < 最低要求 $3"
+	G68_VER="${V}-r${R}"
+}
+
+g68_version_guard luci-app-menusort "$MENUDIR" "$MENUSORT_MIN_VERSION"
+MENUSORT_VERSION="$G68_VER"
+g68_version_guard luci-app-adguardhome "$AGHDIR" "$ADGUARDHOME_MIN_VERSION"
+ADGUARDHOME_VERSION="$G68_VER"
+
+mkdir -p "$ROOT/files/etc"
+{
+	echo "# G68 内置独立仓库应用版本（构建时生成，勿手工编辑）"
+	echo "MENUSORT_VERSION=$MENUSORT_VERSION"
+	echo "MENUSORT_COMMIT=${MENU_COMMIT:-unknown}"
+	echo "ADGUARDHOME_VERSION=$ADGUARDHOME_VERSION"
+	echo "ADGUARDHOME_COMMIT=${AGH_COMMIT:-unknown}"
+} > "$ROOT/files/etc/g68-app-versions"
+say "内置应用版本: menusort $MENUSORT_VERSION / adguardhome $ADGUARDHOME_VERSION（已写入 files/etc/g68-app-versions）"
 
 # ---------- 8) 核心功能守卫 ----------
 sh "$HERE/scripts/verify-maskrom.sh" "$ROOT" || die "长按 Reset→MaskROM 核心功能校验失败"

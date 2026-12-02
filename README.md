@@ -1,243 +1,311 @@
-# NSY G68-PLUS · iStoreOS 24.10 杂交固件（DSA 网络版）
+# 农商云NSY G68-PLUS和彼度云G18 Pro（RK3568,8+256） · iStoreOS 杂交固件（DSA 网络版）
 
-[![Build](https://github.com/iiibeloved/istoreos-hybrid-g68/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/istoreos-hybrid-g68/actions/workflows/build.yml)
-[![Release](https://img.shields.io/github/v/release/iiibeloved/istoreos-hybrid-g68)](https://github.com/iiibeloved/istoreos-hybrid-g68/releases)
+[![构建状态](https://github.com/iiibeloved/istoreos-hybrid-g68-dsa/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/istoreos-hybrid-g68-dsa/actions/workflows/build.yml)
+[![最新 Release](https://img.shields.io/github/v/release/iiibeloved/istoreos-hybrid-g68-dsa)](https://github.com/iiibeloved/istoreos-hybrid-g68-dsa/releases/latest)
 
-> **以 iStoreOS 24.10 官方为基座，移植 NSY G68 实机设备层；网络采用 RTL8367S DSA（lan1-4 / wan），并保留长按 Reset→MaskROM。**
-> 保留 iStoreOS 的完整应用生态与更新节奏，同时获得 **长按 Reset 直接进 MaskROM** 的刷机体验——与 immortalwrt 固件完全一致的刷写方式：USB 双公头 + RKDevTool + 长按 Reset + **强制按地址写**。
+> 一句话简介：给 **农商云NSY G68-PLUS和彼度云G18 Pro（RK3568,8+256）** 用的完整 iStoreOS 固件，保留官方全部应用生态，支持**长按 Reset 直接进 MaskROM** 刷机；网络采用 Linux 主线 **DSA（rtl8365mb 驱动）**，把 5 个网口呈现为独立网卡 `lan1`~`lan4` 与 `wan`。
 
----
+第一次接触本固件？按顺序看这四节即可完成刷机：**[固件特点](#二固件特点) → [刷机前注意事项](#四刷机前注意事项) → [刷机方法](#五刷机方法) → [刷机后注意事项](#六刷机后注意事项)**。想了解实现细节与排错过程，见文末[进阶文档](#十一进阶与可追溯文档)。
 
-## 为什么是"杂交"（Hybrid）
-
-| 层 | 来源 | 说明 |
-|---|---|---|
-| **系统基座** | [iStoreOS 24.10 官方](https://github.com/istoreos/istoreos)（`istoreos-24.10`） | 内核 6.6、官方 feeds、完整软件包生态 |
-| **设备层** | NSY G68 实机验证配置（DTS / u-boot / 分区 / 按键链路） | overlay 方式注入，不改 iStoreOS 源码树 |
-| **应用生态** | iStoreOS 官方 + store/third feed | quickstart、商城、ksmbd、Docker 等随上游更新 |
-
-不在 iStoreOS 里维护一份长期分叉的内核/设备树；设备层以**整文件 overlay** 交付，iStoreOS 升级时冲突面最小。
+> **DSA 版 vs swconfig 版怎么选？** 两个版本功能对等、都能正常上网；DSA 版用主线标准框架，每个网口是独立网卡（便于按口做策略 / 统计 / 桥接），swconfig 版沿用传统交换机配置、生态更成熟。想要“标准、可维护、按口管理”选本版；想要“久经验证、省心”选 [swconfig 版](https://github.com/iiibeloved/istoreos-hybrid-g68)。
 
 ---
 
-## 核心特点
+## 目录
 
-- **长按 Reset → MaskROM（无需短接触点）**
-  SPL 阶段读 SARADC 通道 0；按住 Reset 上电即写 BROM 下载标志并复位，RKDevTool 直接识别 MaskROM 设备。
-- **全量 iStoreOS 包集（863 个包）**
-  quickstart、iStore 商城、Docker、ksmbd、NFS、下载/文件工具等一应俱全，不是裁剪版。
-- **官方基准去重（硬规则）**
-  以 iStoreOS 官方 defconfig / manifest 为唯一基准；第三方与官方**同名**或**同文件**冲突（`dnsmasq` vs `dnsmasq-full`、`libustream` 变体等）一律移除，保证上游更新后重建可预期。
-- **中文条件投递，无孤儿菜单**
-  `g68-i18n` 仅在检测到对应应用已安装时覆盖其界面文件，避免"装了中文包但菜单不存在"的孤儿项。
-- **CI 硬件级审核**
-  `hw-audit` 在编译前交叉核对 DTS ↔ 内核配置 ↔ 包集（DSA 交换机 / XPCS / adc-keys / 存储 / WiFi 豁免），缺关键项直接阻断构建。
-- **三层核心守卫**
-  u-boot 源码、应用后树、编译产物三处断言 `download key pressed`、`adc_channel_single_shot`、`BOOT_MODE_REG=0xfdc20200`，防止 MaskROM 能力被上游改动悄悄破坏。
-- **可复现的构建记录**
-  `upstream.lock`（`state` 分支）记录本次构建的 iStoreOS commit 与 packages/luci/store/third 等各 feed commit。
+- [一、这是什么](#一这是什么)
+- [二、固件特点](#二固件特点)
+- [三、包含内容](#三包含内容)
+- [四、刷机前注意事项](#四刷机前注意事项)
+- [五、刷机方法](#五刷机方法)
+- [六、刷机后注意事项](#六刷机后注意事项)
+- [七、下载与校验](#七下载与校验)
+- [八、已知限制](#八已知限制)
+- [九、常见问题](#九常见问题)
+- [十、本地编译](#十本地编译)
+- [十一、进阶与可追溯文档](#十一进阶与可追溯文档)
+- [致谢](#致谢)
 
 ---
 
-## 目标与不变量（DSA 版）
+## 一、这是什么
 
-1. **基座 = 上游 iStoreOS 官方**（`istoreos-24.10`），每次构建 clone 最新提交；`upstream-watch` / `check-upstream` 在上游变化时自动触发构建；
-2. **网络 = ABC 验证的 DSA 方案**（RTL8367S 5 口：lan1-4 + wan，CPU=gmac0 RGMII）；
-3. **长按 Reset → MaskROM**：u-boot overlay（`boot_mode.c` + ADC defconfig + 板级 dts）与三层守卫，来自本杂交设备层；
-4. **包集 = 全量 + 上游优先去重**：每次构建 `package-guard` 以上游 defconfig 为基准比对，重复项自动注释并回写；
-5. **商城 / quickstart 必须跟随上游**：来自 store / packages / luci feeds，仓库内不固化、不做整文件覆盖；
-6. **ABC 默认可用**：网络 dts 与 `local-mac-address` 保持 ABC 原样（不从仓库侧"优化"）；DSA 驱动直接用主线 6.6 原生 rtl8365mb（已原生支持 RTL8367S，与 ABC 覆盖版本逐字节一致），不再整文件覆盖驱动。
+本固件面向 **农商云NSY G68-PLUS和彼度云G18 Pro（RK3568,8+256） 软路由 / NAS 小板**，把经过真机验证的系统、设备适配与网络方案组合在一起：
 
-## 包去重规则（上游优先，强制）
+| 组成 | 来源 | 带来的好处 |
+| --- | --- | --- |
+| **系统基座** | [iStoreOS 24.10 官方](https://github.com/istoreos/istoreos)（`istoreos-24.10`） | 内核 6.6、官方软件源、完整应用生态，随上游持续更新 |
+| **设备适配层** | NSY G68 真机验证的 DTS / u-boot / 分区 / 按键配置 | 长按 Reset 进 MaskROM、5 口千兆、eMMC 分区布局 |
+| **网络方案** | RTL8367S + 主线 **rtl8365mb DSA 驱动** | 5 口呈现为独立网卡 `lan1`~`lan4` / `wan`，无需私有 swconfig |
 
-1. **基准 = iStoreOS 官方包集**（目标 `make defconfig` 结果）；
-2. 任何第三方/自定义包与官方**同名**或**同文件**或 **PROVIDES 同名** → **以上游为准**，第三方那条注释或删除；
-3. 每次构建 `prepare` 阶段自动执行 `package-guard` 对照上游包清单，重复项自动注释并回写 `configs/`；
-4. 典型例子：`dnsmasq-full`（PROVIDES dnsmasq）→ 保留上游 `dnsmasq`；`luci-ssl-openssl`/`libustream-openssl` → 保留基座变体；`samba4`、WiFi 栈不选。
-
-## 商城 / quickstart 跟随上游
-
-- `luci-app-store`（商城）来自上游 **store feed**（linkease/istore，main 分支）；
-- `quickstart` / `luci-app-quickstart` 来自上游 **packages / luci feed**；
-- 仓库内**不固化**这两者的代码或翻译覆盖（仅对无官方中文的第三方应用做条件 i18n）；
-- 每次构建 `feeds update` 拉取最新上游版本；如与上游包重复，按去重规则**以上游为准**。
-
-## 网络模型（RTL8367S DSA，5 口全用）
-
-| 逻辑接口 | 硬件 | 角色 |
-|---|---|---|
-| `lan1` ~ `lan4` | RTL8367S port@0~3 | LAN（同一 br-lan，硬件转发） |
-| `wan` | RTL8367S port@4 | WAN（DHCP / PPPoE） |
-| `port@7 (cpu)` | → gmac0，RGMII fixed-link 1000 | 5 口共用的 CPU 上行 |
-
-- 4 LAN + 1 WAN，**5 个网口全部可用**；
-- 5 口共享 1Gbps CPU 上行（交换机内部互访不受限）；
-- 首次启动后可用 `ip -br link` 查看 `lan1..lan4/wan`；插拔网线可确认物理口与逻辑口对应关系；
-- dts 中的 `local-mac-address` 为 ABC 参考配置的默认值；LAN/WAN 接口 MAC 由板级脚本按 eMMC CID 生成覆盖（与 iStoreOS 默认行为一致）。
-
-## 下载
-
-**最新 Release**：<https://github.com/iiibeloved/istoreos-hybrid-g68/releases/latest>
-
-| 资产 | 说明 |
-|---|---|
-| `istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img.gz` | 固件镜像（约 **99.9 MiB**） |
-| `sha256sums` | 镜像校验值 |
-| `packages.manifest` | 本次构建的完整包清单（约 863 项） |
-
-最新（`g68-hybrid-2026.11.14-r1`）：
-
-```
-sha256: 2952f78d6398a83538551ad9c7af2db8c37e9e12f6649afef41a733fe36adab0
-```
-
-### 国内加速
-
-- `https://gh-proxy.com/https://github.com/iiibeloved/istoreos-hybrid-g68/releases/download/<tag>/<file>`
-- `https://ghfast.top/https://github.com/iiibeloved/istoreos-hybrid-g68/releases/download/<tag>/<file>`
-- `https://ghproxy.net/https://github.com/iiibeloved/istoreos-hybrid-g68/releases/download/<tag>/<file>`
+它**不是裁剪版**：iStoreOS 商店、Docker、文件共享、下载工具等一应俱全。网络部分采用 Linux 主线 DSA（`rtl8365mb`，已原生支持 RTL8367S），不使用 swconfig。
 
 ---
 
-## 刷机步骤
+## 二、固件特点
 
-1. USB **双公头**线连接电脑与设备（OTG 口，靠网口侧 USB）
-2. 安装 **RKDevTool v3.18** + **驱动 v5.12**
-3. 设备断电 → **按住 Reset** 键 → 上电 → 松开 → RKDevTool 显示 **发现一个 MaskROM 设备**
-4. 「高级功能」→ Boot 选择 `rk356x_spl_loader_v1.21.113.bin`
-5. 「获取当前存储」→「**擦除所有**」
-6. 「下载镜像」选择**解压后的 `.img`** → 勾选「**强制按地址写**」→ 执行
+> **✨ 本版主打特性 · 复位键按多久，电源灯就告诉你结果**：系统运行时按下 Reset，电源灯**慢闪**（200ms 亮 / 800ms 灭）→ 松开后**普通重启、保留全部配置**；按住满 5 秒切为**快闪**（80ms 亮 / 80ms 灭）→ 松开后**恢复出厂设置**。任何按压时长都有可视反馈，日常不用猜。
 
-> **本仓库的 u-boot 已内置长按 Reset→MaskROM 支持**（overlay + 三层守卫），刷机时无需短接触点。
-> 若长按无效，可用短接触点法兜底（BROM 模式，loader 相同）。
-> 首次启动约 1–2 分钟，之后进入 iStoreOS 初始化向导。
+- **复位键按时间分流 + 电源灯双频反馈**：短按 / 中按 → 慢闪 → 普通重启（保留配置）；按住满 5 秒 → 快闪 → 恢复出厂。反馈只驱动已声明的电源灯，不写裸 GPIO、不改设备树。
+- **刷机省心：长按 Reset 就能进 MaskROM**：上电时按住 Reset 即可被 RKDevTool 识别，无需拆机短接测试点；刷写方式为 USB 双公头 + RKDevTool + 强制按地址写。
+- **标准 DSA 网络，5 口独立网卡**：`lan1`~`lan4` / `wan` 各自是独立网口，可分别配置、统计与桥接，语义清晰、便于管理与扩展；4 个 LAN 口默认同属 `br-lan`。
+- **开箱就能上网**：LAN 口 DHCP 服务端、WAN 口 DHCP 客户端默认可用，插上网线即可获取地址。
+- **完整 iStoreOS 生态**：商店、初始化向导、Docker、SMB 共享、WebDAV、NFS、文件管理 / 传输、定时控制、上网行为管理等应用全部内置。
+- **稳定可升级、持续跟随上游**：每次构建以 iStoreOS 官方包清单为基准去重，滚动 feed 锁定到已验证提交，编译前做依赖版本校验，避免上游静默漂移导致构建失败；商店与 quickstart 始终跟随上游。
+- **中文界面到位，不留孤儿菜单**：仅当对应应用确实安装时才覆盖其中文界面；DDNS-Go、Lucky 等较新 Go 应用已随固件提供。
+- **服务菜单一键排序**：内置 `luci-app-menusort`（与 standalone 版一致），在「服务」菜单按「英文名 A-Z → 中文名拼音」整理，执行后页面自动刷新；命令 `menusort` / `menusort --list` 亦可手动调用。
+- **核心功能有自动守卫**：网络生命线、蜂窝能力移除、长按进 MaskROM 与复位键按时分流在构建过程被逐项校验，跟随上游更新不会让这些能力退化（见[进阶文档](#十一进阶与可追溯文档)）。
 
-### 分区布局
+---
+
+## 三、包含内容
+
+### 3.1 主要软件
+
+| 类别 | 代表组件 |
+| --- | --- |
+| 商店 / 向导 | `luci-app-store`（iStore 商城）、`luci-app-quickstart`（首页与网络向导） |
+| 容器 | `dockerd`、`containerd`、`runc`、`luci-app-dockerman` |
+| 文件共享 | `samba4-server` + `luci-app-samba4`、`ksmbd-server` + `luci-app-ksmbd`（SMB）、`unishare`、`webdav2`、`nfs-kernel-server` |
+| 网盘 / 下载 | `lucky` + `luci-app-lucky`、`luci-app-fileassistant`、`luci-app-filemanager`、`luci-app-filebrowser`、`luci-app-filetransfer` |
+| 网络 / DNS | `dnsmasq-full`（DNS + DHCP）、`firewall4`、`netifd`、`luci-app-openclash` / `luci-app-passwall` / `luci-app-homeproxy`、DSA 驱动栈 |
+| 系统 / 管控 | `luci-app-diskman` + `smartmontools`（磁盘健康）、`luci-app-timecontrol`、`luci-app-control-webrestriction`、`luci-app-control-weburl`、`luci-app-wolplus`、`luci-app-argon-config` |
+| 其他 | `luci-app-ddns-go`、内网穿透等 iStoreOS 生态应用 |
+
+> 完整且权威的清单是每次 Release 附件中的 **`packages.manifest`**（含依赖展开）。本表只列代表组件，数量与版本以该 manifest 为准。
+
+### 3.2 网口与网络
+
+| 逻辑接口 | 硬件端口 | 角色 |
+| --- | --- | --- |
+| `lan1` ~ `lan4` | RTL8367S port 0~3 | 4 个 LAN 口，默认同属 `br-lan`，DHCP 服务端 |
+| `wan` | RTL8367S port 4 | 1 个 WAN 口，DHCP 客户端（可改 PPPoE） |
+| CPU 上联 | `port@7` → `gmac0`（RGMII fixed-link 1000 Mb/s） | 5 口共用的 CPU 上行 |
+
+- 5 个网口全部可用，交换机内部互访不受 CPU 上行带宽限制。
+- 逻辑口为 DSA 标准命名 `lan1`~`lan4` / `wan`；物理口与逻辑口的对应以刷机后实测为准（见[刷机后注意事项](#六刷机后注意事项)）。
+- 网口按 SGMII 1000 Mb/s fixed-link 工作（真机实测）。
+- LAN/WAN 接口 MAC 由板级脚本按 eMMC CID 生成并覆盖，多次刷机后 MAC 保持稳定。
+
+### 3.3 分区布局
 
 | 分区 | 大小 | 用途 |
-|---|---|---|
+| --- | --- | --- |
 | `uboot` | 16 MiB | u-boot / SPL |
-| `kernel` | 16 MiB | 内核 + DTB（FIT） |
-| `rootfs` | **500 MiB** | 只读 squashfs 系统 |
-| `rootfs_data` | 4096 MiB | 可写 overlay（iStore/opkg、Docker 数据、配置） |
+| `kernel` | 16 MiB | 内核 + DTB（FIT 镜像） |
+| `rootfs` | 500 MiB | 只读 squashfs 系统 |
+| `rootfs_data` | 4096 MiB | 可写 overlay（配置、iStore / opkg、Docker 数据） |
 
-> 镜像文件约 100 MiB（squashfs 压缩后），`rootfs_data` 分区在首次启动时自动创建文件系统。
+> 升级镜像约 **100 MiB**（squashfs 压缩后）；`rootfs_data` 文件系统在首次启动时自动创建。
 
 ---
 
-## 构建流水线
+## 四、刷机前注意事项
 
-```text
-iStoreOS 官方源 (istoreos-24.10)
-        │  clone
-        ▼
-  apply-device.sh ──► 设备层注入（DTS / u-boot overlay / 内核补丁 / 分区 / i18n）
-        │
-        ▼
-  selftest.sh ──► 静态自检（overlay / defconfig / 补丁 / DTS / 镜像定义）
-        │
-        ▼
-  hw-audit.sh ──► 硬件级审核（DTS ↔ kernel-config ↔ 包集 ↔ u-boot defconfig）
-        │
-        ▼
-  package-guard ──► 以官方包清单为基准去重（同名 / 同文件 / PROVIDES）
-        │
-        ▼
-  uboot-check ──► 只编译 u-boot + 三层产物断言
-        │
-        ▼
-  build ──► 全量编译 → 镜像 → 分区表校验 → artifact → Release → 回写 state 锁
+1. **准备工具**：双公头 USB 数据线、`RKDevTool_Release_v3.18`、驱动 `Rockchip_DriverAssitant_v5.12`，以及**解压成 `.img` 的固件**（刷机工具不认 `.img.gz`）。
+2. **核对文件**：下载后用 `sha256sum -c sha256sums` 校验镜像，不一致请重新下载。
+3. **备份配置**：旧系统还能进入时，先在 LuCI「系统 → 备份/升级」导出配置备份。
+4. **接对 USB 口**：用靠近网口一侧的 **USB OTG 口**连接电脑。
+5. **保证供电**：刷写与首次启动期间**不要断电**，eMMC 写入中断最难恢复。
+6. **理清网口角色**：本固件是 **4 LAN（`lan1`~`lan4`）+ 1 WAN（`wan`）**；刷机后需按实测确认哪个物理口是 `wan`，再把上级路由 / 光猫接到该口（见第六节）。
+7. **管理地址预期**：默认网关为 **`192.168.100.1`**（iStoreOS 基座默认，已真机验证；若与局域网冲突，以电脑实际获取到的默认网关为准，首次向导中可修改）。
+
+---
+
+## 五、刷机方法
+
+系统能否进入，选择对应方式：
+
+### 5.1 系统还能进 → 在线升级
+
+```
+LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置」（如需清空则不勾）→ 执行
 ```
 
-| 作业 | 职责 |
-|---|---|
-| `check-upstream` | 对比上游 commit 与 `state` 锁，决定是否构建 |
-| `prepare` | 应用设备层、静态自检、硬件审核、官方基准去重、回写去重结果 |
-| `uboot-check` | 独立编译 u-boot，验证 MaskROM 链路（源码 / 应用后 / 产物） |
-| `build` | 全量编译、镜像校验、Release 发布、`upstream.lock` 回写 |
+### 5.2 首次刷写 / 进不去系统 → MaskROM（USB 刷机）
 
-触发方式：`push`（配置变更）、`workflow_dispatch`（手动）、`schedule`（每周检查）、`upstream-watch`（上游变化自动触发）。
+1. 电脑安装驱动 `Rockchip_DriverAssitant_v5.12`，打开 `RKDevTool_Release_v3.18`。
+2. 设备**断电**，双公头 USB 线连接电脑与设备 OTG 口。
+3. **按住 Reset 键不松开 → 接通电源 → 待 RKDevTool 提示“发现一个 MaskROM 设备”后松开 Reset。**
+   - 若长按无效，可用拆机短接测试点的传统方式兜底（loader 相同）。
+4. 「高级功能」→ 加载 `rk356x_spl_loader_v1.21.113.bin`。
+5. 「获取当前存储」→「**擦除所有**」，进度到 100% 才算成功（若“秒擦除”，需检查 eMMC）。
+6. 「下载镜像」→ 选择**解压后的 `.img`** → **勾选「强制按地址写」** → 点击「执行」，等到 100% 成功。
+7. 完成后断开 USB、重新上电，接好网线。
 
----
-
-## 仓库结构
-
-```text
-device/
-  kernel-dts/            G68 内核设备树（SGMII/XPCS、DSA、adc-keys、eMMC）
-  kernel-config/         内核配置片段（Realtek DSA 等）
-  board.d/               板级网络映射 02_network_g68（不修改上游 02_network）
-  kernel-patches/        910/911/913/914 内核补丁
-  uboot/                 u-boot overlay（boot_mode、defconfig、板级 dts、版本守卫）
-  i18n-overlay/          中文覆盖（28 个文件，条件投递）
-  hw-exemptions.txt      硬件豁免清单（如 WiFi）
-scripts/
-  apply-device.sh        设备层注入（幂等，带版本守卫）
-  selftest.sh            构建前静态自检
-  hw-audit.sh            硬件级内容审核
-  verify-maskrom.sh      MaskROM 三层守卫（repo / applied / built）
-  package-guard.py       官方基准包去重
-  check-partition-table.py  镜像分区表校验
-configs/
-  g68-hybrid.config      734 个包的完整配置（含目标 / 设备 / 分区）
-.github/workflows/       build / maskrom-guard / package-guard / upstream-watch
-```
+> **“强制按地址写”必须勾选**，否则可能写入不完整或校验失败。
 
 ---
 
-## 不变量（任何改动都不得破坏）
+## 六、刷机后注意事项
 
-1. **长按 Reset → MaskROM** 链路可用（三层守卫通过）；
-2. **包集以 iStoreOS 官方为基准**去重，不保留会与官方冲突的第三方包；
-3. **中文条件投递**：只在应用已安装时覆盖，不产生孤儿菜单；
-4. **全量包集**（非裁剪版），WiFi 除外；
-5. **上游只认 iStoreOS**，设备层以 overlay 交付。
+### 复位键的正确用法
+
+同一个物理按键在两个阶段的作用完全不同，请勿混淆：
+
+| 场景 | 操作 | 结果 |
+| --- | --- | --- |
+| **刷机进 MaskROM** | **断电 → 按住 Reset 不松开 → 通电**，待 RKDevTool 识别到设备后再松开 | 进入 MaskROM，用 USB 刷机（见[第五节](#五刷机方法)） |
+| **系统运行时 · 短按 / 中按** | 点按，或按住 1~4 秒后松开 | 电源灯**慢闪** → **普通重启，保留全部配置** |
+| **系统运行时 · 按住到约 5 秒** | 按住不松手 | 电源灯由**慢闪切快闪**，提示“可松手恢复出厂”，并非进入救援模式 |
+| **系统运行时 · 长按 ≥ 5 秒** | 看到闪烁提示后、或按住满 5 秒再松开 | **恢复出厂设置**：清空配置并自动重启，首次启动需再等 1~3 分钟 |
+
+> **恢复出厂只清除用户配置**（`/overlay`），不会抹掉固件本身，也不会退回旧版本；完成后需重新走初始化设置。
+> **MaskROM 与恢复出厂互不冲突**：前者是上电瞬间 U-Boot 的行为，后者是 Linux 系统运行时的行为，刷机流程保持不变。
+
+### 刷机后操作清单
+
+1. **耐心等待首次启动（约 1~3 分钟）。** 首次开机会创建 `rootfs_data` 并执行初始化脚本，期间网口灯闪烁、页面暂时打不开属正常现象；**不要断电或反复重启**。
+2. **进入初始化向导。** 浏览器访问默认网关（通常 **`http://192.168.100.1`**，或执行 `ipconfig` / `route -n` 查看默认网关）→ 按 iStoreOS 向导完成设置，并**第一时间修改 root 密码**。
+3. **确认网口识别正常。** SSH / TTYD 登录后执行 `ip -br link`，应能看到 `lan1`、`lan2`、`lan3`、`lan4`、`wan` 五个网卡——看到这五个独立网卡，说明 DSA 驱动与网口初始化已正常工作。
+4. **先确认 LAN，再接 WAN。** 电脑接任意 LAN 口（`lan1`~`lan4`），应能自动获取 `192.168.100.x` 并打开管理页；再把上级路由 / 光猫接到 **`wan` 口**（默认 DHCP，可改 PPPoE）。
+5. **核对物理口与逻辑口对应。** 逐一插拔网线，观察 `ip -br link` 中哪个 `lanX` / `wan` 的 `UP` 状态随之变化；`lan1`~`lan4` 应同属 `br-lan`，`wan` 不应在 `br-lan` 中。
+6. **验证外网与软件源。** 执行 `ping -c3 223.5.5.5 && opkg update`，全通即正常。
+7. **完成配置后备份。** 系统 → 备份/升级 → 生成配置备份并妥善保存。
+8. **SMB 服务开箱即用。** 固件默认启用 `samba4`、关闭 `ksmbd` 自启（二者都监听 445，同时自启会争用端口）。如需改用 ksmbd：在「系统 → 启动项」禁用 `samba4`、启用 `ksmbd` 并重启。
+9. **菜单说明。** 首页（QuickStart）固定为左侧第一项，网络向导（NetworkGuide）紧随其后；独立“设置向导”与多余“管理面板”已移除，不影响配网功能。`wol` 显示“网络唤醒”、`wolplus` 显示“网络唤醒++”，`samba4` 显示“网络共享++”、`ksmbd` 显示“网络共享”，便于区分。
+10. **蜂窝能力已整体移除**：固件不含任何 4G/5G/短信功能。注意 SMSC 以太网 PHY 驱动（`kmod-phy-smsc` 等）名字含 sms 但与蜂窝无关，予以保留。
+
+### 常见误区
+
+- 只接了 LAN 口、没接 WAN → 能进管理页但上不了外网，属正常，接好 WAN 即可。
+- 上级路由 LAN 口与本机 LAN 同为 `192.168.100.x` → 地址冲突，先在向导里把本机 LAN 改到其它网段。
+- `ip -br link` 里没有 `lan1`~`lan4` / `wan` → 所用镜像的内核 DSA 配置可能丢失。本固件的 `rtl8365mb` / tagger 是**内核内建**，本就不会出现在 opkg 包清单里，请勿以此判定驱动缺失；应核对构建产物的内核配置与 `ip -br link` 实测结果。
+- 网口按 SGMII 1000 Mb/s fixed-link 工作（真机实测）→ 规格如此，不是故障。
 
 ---
 
-## 注意事项 / 已知限制
+## 七、下载与校验
 
-- **本固件不使用 WiFi**：G68 的 MT7916 未启用（WiFi 栈整体不选），如需无线请勿刷此固件。
-- **SMB 使用 ksmbd**：`samba4` 在新工具链上编译失败，已排除；SMB 共享由 ksmbd + `luci-app-ksmbd` 提供。
-- **DNS 使用基座 dnsmasq**：不选 `dnsmasq-full`（会与官方包文件冲突）。
+- **最新 Release**：<https://github.com/iiibeloved/istoreos-hybrid-g68-dsa/releases/latest>
+- 版本号、镜像与校验值**以 Release 页面为准**（本仓库持续更新，本文不写死版本号与哈希，避免过期）。
+
+| 资产 | 说明 |
+| --- | --- |
+| `istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img.gz` | 固件镜像（约 100 MiB，刷机前需解压） |
+| `sha256sums` | 镜像校验值 |
+| `packages.manifest` | 本次构建完整包清单（含依赖展开，以 Release 附件为准） |
+
+**国内加速**（把 `<tag>` 和 `<file>` 替换为实际版本号与文件名，`https://` 后拼接以下前缀）：
+
+- `https://gh-proxy.com/https://github.com/iiibeloved/istoreos-hybrid-g68-dsa/releases/download/<tag>/<file>`
+- `https://ghfast.top/https://github.com/iiibeloved/istoreos-hybrid-g68-dsa/releases/download/<tag>/<file>`
+- `https://ghproxy.net/https://github.com/iiibeloved/istoreos-hybrid-g68-dsa/releases/download/<tag>/<file>`
+
+---
+
+## 八、已知限制
+
+- **不使用 WiFi**：G68 的 MT7916 未启用（WiFi 栈整体不选），需要无线请另行方案。
+- **DNS/DHCP 用 `dnsmasq-full`**：与 `dnsmasq` 互斥，二者只能选其一。
 - **SSL 栈为 mbedtls**：不选 `luci-ssl-openssl`（会与基座 `libustream-mbedtls` 冲突）。
-- **2.5G 口**：SGMII 走 fixed-link 1000 Mb/s（真机实测），非 2500 Mb/s。
-- **main 分支受保护**：CI 的构建状态写入 `state` 分支的 `upstream.lock`，`check-upstream` / `upstream-watch` 优先读取该分支。
-- **镜像需真机验收**：LAN/WAN、eMMC/USB、长按 Reset、中文界面与商城均建议实机确认。
+- **网口 1000 Mb/s**：SGMII 1000 Mb/s fixed-link 工作（真机实测）。
+- **DSA 需真机验收**：`rtl8365mb` 对 RTL8367S 的识别、端口物理对应、实际链路速率建议实机逐项确认。
 
 ---
 
-## 本地构建
-
-```sh
-git clone --depth 1 -b istoreos-24.10 https://github.com/istoreos/istoreos.git
-sh scripts/apply-device.sh istoreos          # 注入设备层
-sh scripts/selftest.sh istoreos              # 静态自检
-sh scripts/hw-audit.sh                       # 硬件审核
-cp configs/g68-hybrid.config istoreos/.config
-cd istoreos && make defconfig && make -j"$(nproc)"
-```
-
-产物：`istoreos/bin/targets/rockchip/armv8/*nsy_g68-plus*sysupgrade.img.gz`
-
----
-
-## 故障排查
+## 九、常见问题
 
 | 现象 | 处理 |
-|---|---|
-| 构建报 `check_data_file_clashes` | 按「官方基准去重」规则，移除日志中 `wants to install file` 的第三方包变体 |
-| 构建报 `root.ext4 Error 1` / 空间不足 | 确认 `CONFIG_TARGET_ROOTFS_PARTSIZE` 为 500 |
-| 长按 Reset 无反应 | 检查 Reset 键焊接/排线，或用短接触点法兜底进 MaskROM |
-| 刷机后无法启动 | 重新「擦除所有」后按「强制按地址写」再刷；确认 loader 版本 |
-| 商城/quickstart 无中文 | 确认已安装对应应用后重启（i18n 条件投递） |
+| --- | --- |
+| 刷机后只能当交换机、拿不到 IP、无 WAN | 先执行 `ip -br link` 看是否有 `lan1`~`lan4` / `wan`。本版 DSA 驱动是**内核内建**，不会（也不必）出现在 `packages.manifest` 的 `kmod-dsa*` 清单里，请勿按该清单判断驱动缺失；若五个网卡确实缺失，请核对构建产物并重刷带守卫的新版（排查细节见[进阶文档](#十一进阶与可追溯文档)） |
+| `ip -br link` 看不到 `lan1`~`lan4` / `wan` | 镜像缺 DSA 驱动或设备树不匹配，重刷带 915 补丁与 DSA 驱动的新版 |
+| 能进管理页但上不了外网 | 检查 `wan` 口是否接了上级路由 / 光猫；`wan` 是否为 DHCP；上级 LAN 是否与本机能正常连通 |
+| 管理页打不开 | 用 `ipconfig` 查电脑默认网关再访问；或确认处于同网段；首次启动请等 1~3 分钟 |
+| RKDevTool 找不到 MaskROM 设备 | 检查驱动、USB 线（须为数据线）与 OTG 口；长按 Reset 时序或改用短接触点法 |
+| 刷机中途报错 / 校验失败 | 重新“擦除所有”后勾选“强制按地址写”再刷；核对 sha256 |
+| 商城 / quickstart 无中文 | 商城与向导跟随上游，版本更新后自带；中文为条件投递 |
+| 服务菜单里找不到 Modem / Cellular Network | 这是刻意隐藏的，固件不含 4G/5G/短信能力；如需蜂窝请另刷带蜂窝的版本 |
+
+---
+
+## 十、本地编译
+
+> 想自己编译或复现 Release 时按本节执行；日常刷机无需编译。以下命令在 **Ubuntu 22.04** 上验证，全程在本仓库根目录操作，磁盘建议留 **60 GB 以上**。每一步都对应自动构建里的同名守卫，顺序不要调换。
+
+**① 安装编译依赖**（干净系统必做，缺工具会在 `make` 阶段报奇怪错误）：
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libelf-dev libncurses-dev libssl-dev python3 rsync swig unzip zlib1g-dev file wget curl ca-certificates ccache time python3-pyelftools python3-setuptools python3-dev libgnutls28-dev device-tree-compiler bc bzip2 patch perl cpio xsltproc
+```
+
+**② 克隆本仓库**（含设备层脚本与配置），再克隆上游源码到本仓库目录内：
+
+```sh
+git clone https://github.com/iiibeloved/istoreos-hybrid-g68-dsa.git
+cd istoreos-hybrid-g68
+git clone --depth 1 -b istoreos-24.10 https://github.com/istoreos/istoreos.git
+sh scripts/apply-device.sh istoreos          # 注入设备层（含小包源 feeds.conf、分区表、复位键脚本）
+sh scripts/selftest.sh istoreos              # 静态自检：配置/补丁/脚本行尾
+sh scripts/hw-audit.sh                       # 硬件级审核：DTS ↔ 驱动/配置交叉核对
+```
+
+**③ 更新 feeds 并锁定版本**（`../scripts`、`../configs` 指本仓库根目录）：
+
+```sh
+cd istoreos
+./scripts/feeds update -a
+sh ../scripts/feed-pin.sh . ../configs/feeds.lock            # 固定滚动 feed 到已验证提交
+./scripts/feeds install -a
+# 按名补装官方 feeds 未收纳、但本固件需要的包（缺任一会被跳过，不会中断）
+for p in quickstart luci-app-quickstart luci-app-ddns-go ddns-go \
+         luci-app-openclash luci-app-passwall luci-app-homeproxy \
+         sing-box xray-core geoview smartdns haproxy shadowsocks-rust \
+         shadowsocksr-libev simple-obfs v2ray-plugin chinadns-ng dns2socks microsocks tcping; do
+  ./scripts/feeds install "$p" >/dev/null 2>&1 || echo "跳过 $p"
+done
+sh ../scripts/feed-sources.sh . ../configs/feed-precedence.txt # 固定同名包生效来源
+# Go 工具链放宽：small feed 的 sing-box/xray/ddns-go 要求 go>=1.25，local 模式会编译失败
+for f in $(grep -rl 'GOTOOLCHAIN=local' feeds/packages/lang/golang/ 2>/dev/null); do
+  sed -i 's/GOTOOLCHAIN=local/GOTOOLCHAIN=auto/g' "$f"
+done
+```
+
+**④ 写入配置并做编译前守卫**：
+
+```sh
+cp ../configs/g68-hybrid.config .config
+make defconfig
+# defconfig 会把 EXT4FS 拉回 y，必须二次压回，否则镜像阶段 make_ext4fs 容量不足
+sed -i -E 's/^CONFIG_TARGET_ROOTFS_EXT4FS=y$/# CONFIG_TARGET_ROOTFS_EXT4FS is not set/' .config
+sh ../scripts/dep-guard.sh . ../configs/feed-precedence.txt  # 依赖版本守卫
+sh ../scripts/verify-critical.sh config .config              # 核心网络包守卫（defconfig 后；DSA 驱动内核内建）
+```
+
+**⑤ 编译**（并行失败时自动给出单线程重试命令）：
+
+```sh
+make -j"$(nproc)" || make -j1 V=s    # 并行失败则用单线程打印详细日志定位
+```
+
+**⑥ 编译后校验**（确认补丁真实生效、分区表正确、包齐全）：
+
+```sh
+python3 ../scripts/check-partition-table.py bin/targets/rockchip/armv8/*nsy_g68-plus*squashfs-sysupgrade.img.gz 4096
+cat bin/targets/rockchip/armv8/*.manifest > ../packages.manifest
+sh ../scripts/verify-critical.sh manifest ../packages.manifest # 最终产物包级守卫
+```
+
+产物（相对本仓库根目录）：`istoreos/bin/targets/rockchip/armv8/*nsy_g68-plus*squashfs-sysupgrade.img.gz`
+
+> 任一步守卫报错都不要刷机：按提示回到对应配置文件修正后重编；详细的失败原因与修复过程见[进阶文档](#十一进阶与可追溯文档)。
+
+---
+
+## 十一、进阶与可追溯文档
+
+本 README 只讲**怎么用**。以下踩坑记录、实现路径与构建机制已整理到独立档案，供查询与学习：
+
+- [docs/TECHNICAL_NOTES.md](docs/TECHNICAL_NOTES.md) —— 复位键依赖链与静默盲区修复、电源灯选型过程、DSA 驱动与关键机制、构建流水线、仓库结构、不变量清单、上游更新如何守住。本地编译命令见[十、本地编译](#十本地编译)。
 
 ---
 
 ## 致谢
 
 - [iStoreOS](https://github.com/istoreos/istoreos) —— 系统基座与软件生态
-- [immortalwrt](https://github.com/immortalwrt/immortalwrt) —— 设备层参考与验证经验
+- [immortalwrt](https://github.com/immortalwrt/immortalwrt) —— 设备层参考与真机验证经验
+- Linux 主线 DSA / `rtl8365mb` 驱动维护者
 - 所有上游包维护者
 
 > 本项目仅做设备层移植与 CI 编排，固件内容遵循各上游组件许可证。
